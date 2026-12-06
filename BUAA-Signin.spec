@@ -20,6 +20,7 @@ a = Analysis(
         'core.boya_crypto',
         'core.boya_client',
         'core.boya_scheduler',
+        'core.ibuaa',
         'core.autostart',
         'qrcode',
         'qrcode.image.pil',

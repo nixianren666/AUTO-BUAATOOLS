@@ -275,6 +275,9 @@ class BoyaClient:
                     raise
         try:
             resp = self.http_client.post(endpoint_url, content=req_enc.body, headers=headers, timeout=25)
+            if 300 <= resp.status_code < 400:
+                self.token = None
+                raise BoyaSessionExpired("博雅会话已失效")
             if resp.status_code == 401:
                 self.token = None
                 raise BoyaSessionExpired("博雅会话已失效")

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from core import operations
@@ -97,6 +97,11 @@ class RegularWrites(unittest.IsolatedAsyncioTestCase):
         self.client.operation_user = "fixture-account"
         self.client.user_id, self.client.session_id = "fixture-id", "fixture-session"
         self.client.clock = lambda: self.current
+        self.client.ibuaa = type("_MockIbuaa", (), {
+            "operation_user": "fixture-account",
+            "credentials_provider": None,
+            "acquire_iclass_oauth_code": AsyncMock(return_value="fixture-oauth-code"),
+        })()
         self.classes = [{"courseSchedId": "1001", "classBeginTime": "2026-10-14 09:00:00", "classEndTime": "2026-10-14 10:00:00", "signStatus": 0}]
         async def classes():
             return list(self.classes)
@@ -105,6 +110,13 @@ class RegularWrites(unittest.IsolatedAsyncioTestCase):
             if request.method == "GET":
                 self.current += timedelta(seconds=self.delay)
                 return httpx.Response(200, json={"timestamp": self.timestamp})
+            if request.url.path.endswith("/get_sign_secret.action"):
+                return httpx.Response(200, json={
+                    "STATUS": "0",
+                    "taskid": "fixture-task-id",
+                    "signSecret": "0123456789abcdef0123456789abcdef",
+                    "expire": 60,
+                })
             self.posts.append(request)
             if self.timeout:
                 raise httpx.ReadTimeout("synthetic timeout", request=request)
@@ -155,7 +167,11 @@ class RegularWrites(unittest.IsolatedAsyncioTestCase):
         results = await asyncio.gather(self.client.perform_signin("1001"), self.client.perform_signin("1001", guard=lambda: True))
         self.assertTrue(all(x[0] for x in results))
         self.assertEqual(len(self.posts), 1)
-        self.assertEqual(self.posts[0].url.path, "/app/course/stu_auto_sign.action")
+        self.assertEqual(self.posts[0].url.path, "/app/course/stu_scan_sign.action")
+        params = dict(self.posts[0].url.params)
+        self.assertEqual(params["courseSchedId"], "1001")
+        self.assertEqual(params["taskid"], "fixture-task-id")
+        self.assertEqual(len(params["nonce"]), 8)
 
     async def test_six_attempt_budget_and_group_cooldowns_count_actual_posts(self):
         self.failure = True

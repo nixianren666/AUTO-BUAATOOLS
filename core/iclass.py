@@ -6,8 +6,11 @@ BUAA 课程签到 (iclass) 核心服务模块
 import base64
 import asyncio
 import datetime
+import hashlib
+import hmac
 import logging
 import secrets
+import string
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,6 +22,7 @@ from core import school_traffic
 from core.cas import CasParser
 from core.cas_transport import resolve_auth_redirect, follow_auth_response, CasFlowError, CasCaptchaRequired, CasManualVerification, REDIRECTS
 from core.domain import now as china_now, trusted_url, regular_allowed, regular_window, CHINA
+from core.ibuaa import IbuaaAccountClient, IbuaaError, SIGNIN_OAUTH_URL
 from core import operations
 from core.regular_policy import MAX_POSTS, minimum_retry_delay
 from core.webvpn import from_webvpn_url, to_webvpn_url
@@ -34,7 +38,21 @@ class IclassReadError(RuntimeError):
     """A failed read must not discard credentials or authorize a write."""
 
 SIGNIN_MY_CENTER_URL = "https://iclass.buaa.edu.cn:8346/?type=jumpMyCenter"
+SIGNIN_SECRET_URL = "https://iclass.buaa.edu.cn:8346/app/course/get_sign_secret.action"
+SIGNIN_SCAN_URL = "https://iclass.buaa.edu.cn:8346/app/course/stu_scan_sign.action"
 SIGNIN_LOGIN_REDIRECT_LIMIT = 10
+_NONCE_ALPHABET = string.ascii_letters + string.digits
+
+
+def generate_sign_nonce(length: int = 8) -> str:
+    """生成 8 位字母数字随机 nonce（用于 JYDSIGN 签名，禁止写入日志）。"""
+    return "".join(secrets.choice(_NONCE_ALPHABET) for _ in range(length))
+
+
+def compute_jydsign(sign_secret: str, taskid: str, nonce: str) -> str:
+    """计算 JYDSIGN HMAC-SHA256 十六进制签名，对齐 BUAA stu_scan_sign 合同。"""
+    payload = f"JYDSIGN{taskid}{nonce}stu_scan_sign".encode("utf-8")
+    return hmac.new(sign_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
 def extract_login_name_from_url(url: str) -> Optional[str]:
@@ -103,6 +121,9 @@ class IclassClient:
         self.clock = china_now
         self._signin_lock = asyncio.Lock()
         self.actual_sign_posts = 0
+        self.credentials_provider = None
+        self.ibuaa: Optional[IbuaaAccountClient] = None
+        self._owns_ibuaa = False
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -144,10 +165,28 @@ class IclassClient:
     def is_authenticated(self) -> bool:
         return bool((self.user_id and self.session_id) or self.user_info.get("schoolid"))
 
+    def _get_ibuaa_client(self) -> IbuaaAccountClient:
+        if self.ibuaa is None:
+            self.ibuaa = IbuaaAccountClient(
+                operation_user=self.operation_user,
+                credentials_provider=self.credentials_provider,
+                traffic_allowed=lambda: self.traffic_allowed(),
+                interactive_auth_getter=lambda: self.interactive_auth.get(),
+            )
+            self._owns_ibuaa = True
+        else:
+            if self.operation_user and not self.ibuaa.operation_user:
+                self.ibuaa.operation_user = self.operation_user
+            if self.credentials_provider is not None and self.ibuaa.credentials_provider is None:
+                self.ibuaa.credentials_provider = self.credentials_provider
+        return self.ibuaa
+
     async def close(self):
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
         self._client = None
+        if self._owns_ibuaa and self.ibuaa is not None:
+            await self.ibuaa.close()
         self._cookies.clear()
         self.user_id = None
         self.session_id = None
@@ -490,6 +529,9 @@ class IclassClient:
                     self.user_id = self.session_id = None
                     raise IclassSessionExpired("课堂会话失效，请重新认证")
                 resp.raise_for_status()
+                if "<html" in resp.text.lower() and CasParser.extract_execution(resp.text):
+                    self.user_id = self.session_id = None
+                    raise IclassSessionExpired("课堂会话失效，请重新认证")
 
                 data = resp.json()
                 if not isinstance(data, dict):
@@ -588,17 +630,49 @@ class IclassClient:
                 return True, "官方已确认签到，无需重复提交"
             if not regular_allowed(course, self.clock()):
                 return False, "不在开课前十分钟至下课的有效窗口、下课时间未核实或考勤状态未知，未提交"
-            response = await self.client.get(self.wrap_url("https://iclass.buaa.edu.cn:8347/app/common/get_timestamp.action"))
-            response.raise_for_status()
-            timestamp = response.json().get("timestamp")
+            try:
+                response = await self.client.get(self.wrap_url("https://iclass.buaa.edu.cn:8347/app/common/get_timestamp.action"))
+            except school_traffic.SchoolTrafficPaused as exc:
+                return False, str(exc)
+            except httpx.HTTPError:
+                return False, "获取学校时间失败，未提交签到"
+            if response.status_code in REDIRECTS:
+                loc = response.headers.get("Location", "")
+                unwrapped = from_webvpn_url(loc) if loc else ""
+                if "sso.buaa.edu.cn" in unwrapped or "/login" in unwrapped:
+                    self.user_id = self.session_id = None
+                    raise IclassSessionExpired("课堂会话失效，请重新认证")
+                return False, "获取学校时间失败，未提交签到"
+            if response.status_code in (401, 403):
+                self.user_id = self.session_id = None
+                raise IclassSessionExpired("课堂会话失效，请重新认证")
+            if response.status_code != 200:
+                return False, "获取学校时间失败，未提交签到"
+            if "<html" in response.text.lower() and CasParser.extract_execution(response.text):
+                self.user_id = self.session_id = None
+                raise IclassSessionExpired("课堂会话失效，请重新认证")
+            try:
+                timestamp = response.json().get("timestamp")
+            except Exception:
+                timestamp = None
             if not timestamp or not str(timestamp).isdigit() or len(str(timestamp)) not in (10, 13):
                 return False, "获取学校时间失败，未提交签到"
-            seconds = int(timestamp) / (1000 if len(str(timestamp)) == 13 else 1)
+            raw_ts_str = str(timestamp)
+            timestamp_ms = str(int(raw_ts_str) * 1000) if len(raw_ts_str) == 10 else raw_ts_str
+            seconds = int(raw_ts_str) / (1000 if len(raw_ts_str) == 13 else 1)
             school_now = datetime.datetime.fromtimestamp(seconds, CHINA).replace(tzinfo=None)
             if abs((school_now-self.clock()).total_seconds()) > 30 or not regular_allowed(course, school_now):
                 return False, "设备与学校时间偏差过大或学校窗口已关闭，未提交"
             if self.clock().date() != query_day or not self.request_guard() or (guard is not None and not guard()) or not regular_allowed(course, self.clock()):
                 return False, "账号已暂停或已超过签到窗口，未提交"
+
+            # 准备 i北航 OAuth2 + get_sign_secret.action 签名材料（位于账本认领前，失败绝不耗预算或标 uncertain）
+            secret_data = await self._prepare_scan_secret()
+            if isinstance(secret_data, tuple):
+                return secret_data
+            taskid = secret_data["taskid"]
+            sign_secret = secret_data["sign_secret"]
+
             try:
                 start, _ = regular_window(course, self.clock())
                 claimed = operations.ledger.claim(key, limit=MAX_POSTS, retry_delay=lambda attempts: minimum_retry_delay(attempts, self.clock() < start and school_now < start))
@@ -615,38 +689,72 @@ class IclassClient:
             if not still_allowed():
                 operations.ledger.failed_before_send(key)
                 return False, "账号已暂停或已超过签到窗口，未提交"
+            nonce = generate_sign_nonce()
+            signature = compute_jydsign(sign_secret, taskid, nonce)
+            scan_params = {
+                "courseSchedId": str(course_id),
+                "timestamp": timestamp_ms,
+                "id": str(self.user_id),
+                "taskid": taskid,
+                "nonce": nonce,
+                "signature": signature,
+            }
             write_scope = self.final_write_guard.set(still_allowed)
             try:
                 self.actual_sign_posts += 1
-                signin_form = {
-                    "id": str(self.user_id),
-                    "courseSchedId": str(course_id),
-                    "routerInfo": "02:00:00:00:00:00",
-                    "longitude": "0",
-                    "latitude": "0",
-                    "machineInfo": "Android",
-                }
                 response = await self.client.post(
-                    self.wrap_url("https://iclass.buaa.edu.cn:8181/app/course/stu_auto_sign.action"),
+                    self.wrap_url(SIGNIN_SCAN_URL),
+                    params=scan_params,
                     headers={"sessionId": self.session_id},
-                    data=signin_form,
                 )
+                if 300 <= response.status_code < 400:
+                    loc = response.headers.get("Location", "")
+                    unwrapped = from_webvpn_url(loc) if loc else ""
+                    if "sso.buaa.edu.cn" in unwrapped or "/login" in unwrapped:
+                        self.user_id = self.session_id = None
+                    operations.ledger.finish(key, "failed")
+                    return False, "课堂会话已过期或学校接口重定向，请重试"
                 if response.status_code in (401, 403):
                     self.user_id = self.session_id = None
                     operations.ledger.finish(key, "failed")
                     return False, "课堂会话过期，请重新认证"
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    operations.ledger.finish(key, "failed")
+                    return False, f"学校签到接口返回 HTTP {response.status_code}，未确认成功"
+                if "<html" in response.text.lower() and CasParser.extract_execution(response.text):
+                    self.user_id = self.session_id = None
+                    operations.ledger.finish(key, "failed")
+                    return False, "课堂会话已过期，请重新认证"
                 data = response.json()
                 if not isinstance(data, dict) or "STATUS" not in data:
                     raise ValueError("签到返回缺少官方状态")
-                if str(data.get("STATUS")) in ("0", "200", "success") and not isinstance(data.get("result"), dict):
-                    raise ValueError("签到已接受但缺少动作结果，等待官方复核")
-                if str(data.get("STATUS")) in ("0", "200", "success") and str(data["result"].get("stuSignStatus")) not in ("0", "1"):
-                    raise ValueError("签到动作结果不明确，等待官方复核")
-                success = str(data.get("STATUS")) in ("0", "200", "success") and str((data.get("result") or {}).get("stuSignStatus")) == "1"
+                raw_status = data.get("STATUS")
+                status_text = "" if isinstance(raw_status, bool) or raw_status is None else str(raw_status).strip()
+                if not status_text:
+                    raise ValueError("签到返回状态格式无效")
+                if status_text in ("0", "200", "success"):
+                    result_obj = data.get("result")
+                    if result_obj is None:
+                        success = True
+                    elif isinstance(result_obj, dict):
+                        if "stuSignStatus" not in result_obj or result_obj["stuSignStatus"] is None:
+                            success = True
+                        else:
+                            raw_sign_status = result_obj["stuSignStatus"]
+                            if isinstance(raw_sign_status, bool):
+                                raise ValueError("签到动作结果不明确，等待官方复核")
+                            try:
+                                sign_status_int = int(raw_sign_status)
+                            except (TypeError, ValueError) as exc:
+                                raise ValueError("签到动作结果不明确，等待官方复核") from exc
+                            success = sign_status_int != 0
+                    else:
+                        raise ValueError("签到动作结果格式异常，等待官方复核")
+                else:
+                    success = False
                 message = data.get("ERRMSG")
                 operations.ledger.finish(key, "success" if success else "failed")
-                if not success and message and "登录" in message:
+                if not success and message and "登录" in str(message):
                     self.user_id = self.session_id = None
                 return success, sanitize_signin_message(success, message)
             except school_traffic.SchoolTrafficPaused as exc:
@@ -662,3 +770,67 @@ class IclassClient:
                 raise
             finally:
                 self.final_write_guard.reset(write_scope)
+
+    async def _prepare_scan_secret(self):
+        """获取一次性的 OAuth2 code 并向 iClass :8346 申请 (taskid, signSecret)。
+
+        失败时绝不触碰操作账本或标记 uncertain；401 时刷新 iClass 会话并重试一次。
+        """
+        ibuaa_client = self._get_ibuaa_client()
+        for attempt in range(2):
+            try:
+                code = await ibuaa_client.acquire_iclass_oauth_code(SIGNIN_OAUTH_URL)
+                secret_url = self.wrap_url(
+                    f"{SIGNIN_SECRET_URL}?code={urllib.parse.quote(code, safe='')}"
+                )
+                resp = await self.client.post(
+                    secret_url,
+                    headers={"sessionId": self.session_id},
+                )
+            except asyncio.CancelledError:
+                raise
+            except school_traffic.SchoolTrafficPaused as exc:
+                return False, str(exc)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                return False, "连接尚未建立，未发送签到；将在有效窗口内退避重试"
+            except IbuaaError as exc:
+                return False, str(exc)
+            except Exception as exc:
+                return False, f"获取签到签名密钥异常({type(exc).__name__})，未提交签到"
+
+            if resp.status_code in (401, 403):
+                if attempt == 0:
+                    self.user_id = self.session_id = None
+                    try:
+                        refreshed = await self.login_iclass()
+                    except Exception:
+                        refreshed = False
+                    if refreshed and self.session_id and self.user_id:
+                        continue
+                self.user_id = self.session_id = None
+                raise IclassSessionExpired("iClass 业务会话已失效，请重新登录后再签到")
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("Location", "")
+                unwrapped = from_webvpn_url(loc) if loc else ""
+                if "sso.buaa.edu.cn" in unwrapped or "/login" in unwrapped:
+                    self.user_id = self.session_id = None
+                    raise IclassSessionExpired("iClass 业务会话已失效，请重新登录后再签到")
+                return False, "iClass 签名密钥请求发生非预期跳转，未提交签到"
+            if resp.status_code != 200:
+                return False, f"无法获取 iClass 签名密钥 (HTTP {resp.status_code})，未提交签到"
+            if "<html" in resp.text.lower() and CasParser.extract_execution(resp.text):
+                self.user_id = self.session_id = None
+                raise IclassSessionExpired("iClass 业务会话已失效，请重新登录后再签到")
+            try:
+                payload = resp.json()
+            except Exception:
+                return False, "iClass 签名密钥响应格式无效，未提交签到"
+            if not isinstance(payload, dict):
+                return False, "iClass 签名密钥响应格式无效，未提交签到"
+            status = str(payload.get("STATUS", "")).strip()
+            taskid = str(payload.get("taskid") or "").strip()
+            sign_secret = str(payload.get("signSecret") or "").strip()
+            if status != "0" or not taskid or not sign_secret:
+                return False, "iClass 签名密钥响应缺少有效签名材料，未提交签到"
+            return {"taskid": taskid, "sign_secret": sign_secret}
+        return False, "无法获取 iClass 签名密钥，未提交签到"

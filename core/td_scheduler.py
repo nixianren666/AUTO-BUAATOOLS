@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 
-from core.td_client import TDClient, TDRejected, DEVICES
+from core.td_client import TDClient, TDPreSendError, TDRejected, DEVICES
 from core import school_traffic
 from core.td_store import owner_key
 from core.td_policy import validate_settings, open_on_date
@@ -397,13 +397,18 @@ class TDEngine:
             return (self.valid(username, fresh, j["entry_at"], manual=manual_phase is not None or batch)
                     and (not batch or (current_job.get('batch_active') is True and self.clock().timestamp()<current_job.get('batch_window_end',0)))
                     and (fresh["start"], fresh["end"],fresh['semester_start'],fresh['semester_end']) == tuple(j["period"]))
+        check_sent = False
         try:
             # Read before the first write, and use the same timestamp for the
             # paired check/photo message. Each phase's media ID is persistent.
-            photo = self.store.read_image(username, j[phase + "_image"])
+            try:
+                photo = self.store.read_image(username, j[phase + "_image"])
+            except Exception as exc:
+                raise TDPreSendError("TD本地照片读取失败，未发送请求") from exc
             if not guard():
-                raise ValueError()
+                raise TDPreSendError("TD条件不满足，未建立连接")
             count = self.client.check(username, j[phase + "_device"], stamp, guard)
+            check_sent = True
             self.client.photo(j[phase + "_device"], stamp, photo, guard)
             with self.store.transaction():
                 p = self.store.profile(owner)
@@ -423,6 +428,24 @@ class TDEngine:
                         j.update(batch_active=False,batch_finished=True,note='当日队列已完成；请求接收不等于学校最终有效次数')
                 self.store.save_job(owner, day, j); self.store.save_profile(owner, p)
             self.log("info", "TD入口及照片已接收，等待配对出口" if phase == "entry" else "TD本轮进出门及照片已接收；请以官方记录为准", username=username, category="td")
+        except TDPreSendError as exc:
+            if check_sent:
+                with self.store.transaction():
+                    j.update(state="uncertain", batch_active=False, batch_finished=True,
+                             note="学校未接受或结果未确认，已暂停且不重发，请核对官方记录")
+                    p = self.store.profile(owner); p["enabled"] = False
+                    self.store.save_job(owner, day, j); self.store.save_profile(owner, p)
+                self.log("warning", "TD请求未确认或失败，已停止重发；请核对官方记录", username=username, category="td")
+            else:
+                with self.store.transaction():
+                    if phase == "entry":
+                        j.update(state="idle", attempted=max(0, j["attempted"] - 1),
+                                 due=stamp + 60, note="TD连接未建立或条件未满足，未发送入口请求")
+                    else:
+                        j.update(state="waiting_exit", due=stamp + 30,
+                                 note="TD出口连接尚未建立，等待重试")
+                    self.store.save_job(owner, day, j)
+                self.log("warning", str(exc) or "TD连接尚未建立，未发送请求", username=username, category="td")
         except Exception as exc:
             try:
                 with self.store.transaction():

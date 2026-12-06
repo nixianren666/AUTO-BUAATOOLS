@@ -106,14 +106,22 @@ class SigninScheduler:
             if not client or not allowed():
                 return
             try:
+                classes = []
+                skipped_read_backoff = False
                 async with getattr(account, "regular_background_lock", nullcontext()):
                     if not allowed():
                         return
                     if account and regular_snapshot_fresh(account, self.clock()) and client.is_authenticated():
                         classes = account.last_classes
-                    else:
-                        if account and time.monotonic() < getattr(account, "regular_background_retry_at", 0):
+                    elif account and time.monotonic() < getattr(account, "regular_background_retry_at", 0):
+                        # Read backoff must skip background refreshes without starving
+                        # courses already cached for today that entered their sign-in window.
+                        skipped_read_backoff = True
+                        if client.is_authenticated() and getattr(account, "last_classes", None):
+                            classes = list(account.last_classes)
+                        else:
                             return
+                    else:
                         if not client.is_authenticated():
                             if not account or not self.reconnect_account or not await self.reconnect_account(account):
                                 if account:
@@ -140,6 +148,8 @@ class SigninScheduler:
                             account.last_refresh_time = self.clock().isoformat(timespec="seconds")
                             account.regular_health = {"stale": False, "last_success": account.last_refresh_time, "error": None}
                             regular_read_succeeded(account)
+                if skipped_read_backoff and not classes:
+                    return
                 for course in classes:
                     if not allowed():
                         break
@@ -229,11 +239,18 @@ class SigninScheduler:
             success, message = await item["client"].perform_signin(cid, guard=allowed)
         except asyncio.CancelledError:
             raise
+        except IclassSessionExpired:
+            self._delay_preflight(key)
+            self.log("课堂会话过期，正在尝试重新认证后在窗口内重试。", "warning", item["username"], item.get("name"))
+            account = item.get("account")
+            if self.reconnect_account and account:
+                await self.reconnect_account(account)
+            return
         except Exception as exc:
             after_record = record_reader(cid) if callable(record_reader) else None
             if after_record and after_record[0] in ("pending", "uncertain"):
                 self.pending_notified.add(key)
-                self.log("签到请求结果不确定，仅同步官方课表，不盲目补发。", "warning", item["username"], item.get("name"))
+                self.log(f"签到请求结果不确定({type(exc).__name__})，仅同步官方课表，不盲目补发。", "warning", item["username"], item.get("name"))
             else:
                 self._delay_preflight(key, getattr(exc, "retry_after", 0))
                 self.log("签到预检未完成，将在窗口内退避检查：" + type(exc).__name__, "warning", item["username"], item.get("name"))

@@ -30,6 +30,10 @@ class TDUncertain(RuntimeError):
     """No replay: the peer may already have accepted the request."""
 
 
+class TDPreSendError(TDUncertain):
+    """Failed locally or before TCP connect/sendall; zero application bytes sent."""
+
+
 class TDRejected(RuntimeError):
     """An explicit negative reply; a new round still consumes the daily budget."""
 
@@ -54,15 +58,22 @@ class TDClient:
                     raise ConnectionError()
                 result.extend(chunk)
             return bytes(result)
+        sent = False
         try:
             if not guard():
-                raise TDUncertain("账号已暂停或允许时间已结束，未建立连接")
+                raise TDPreSendError("账号已暂停或允许时间已结束，未建立连接")
             with self.socket_factory(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                remaining(sock)
-                sock.connect(("10.212.28.38", 8888))
+                try:
+                    remaining(sock)
+                    sock.connect(("10.212.28.38", 8888))
+                except TDPreSendError:
+                    raise
+                except Exception as exc:
+                    raise TDPreSendError("连接 TD 服务失败，未发送请求") from exc
                 if not guard():
-                    raise TDUncertain("账号已暂停或配对窗口已结束，未继续发送")
+                    raise TDPreSendError("账号已暂停或配对窗口已结束，未继续发送")
                 remaining(sock)
+                sent = True
                 sock.sendall(struct.pack(">lB", len(data), kind) + data)
                 size, code = struct.unpack(">lB", receive(sock, 5))
                 if code != kind or not 1 <= size <= 65536:
@@ -71,10 +82,14 @@ class TDClient:
                 if not isinstance(result, dict):
                     raise ValueError()
                 return result
+        except TDPreSendError:
+            raise
         except TDUncertain:
             raise
         except Exception as exc:
             # Do not expose peer text, identifiers or socket internals to the UI.
+            if not sent:
+                raise TDPreSendError("TD发送前异常，未发出数据") from exc
             raise TDUncertain("连接或响应未确认；已停止重发，请核对官方记录") from exc
 
     def check(self, username, device, stamp, guard):

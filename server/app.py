@@ -33,7 +33,8 @@ from server.management import install as install_management
 from server.presentation import StartupPresentation, capabilities
 from server.update_routes import install as install_updates
 
-from core.iclass import IclassClient, IclassSessionExpired
+from core.iclass import IclassClient, IclassReadError, IclassSessionExpired
+from core.ibuaa import IbuaaAccountClient
 from core.scheduler import SigninScheduler, regular_snapshot_fresh
 from core.regular_policy import regular_read_failed, regular_read_succeeded
 from core.boya_client import BoyaClient, BoyaApiError, BoyaSessionExpired, extract_real_name_from_stats
@@ -257,6 +258,11 @@ class AccountState:
         self.boya_require_auto_sign = True
         self.boya_allow_offline = False
         self.campus = campus or "北京"
+        self.ibuaa = IbuaaAccountClient(
+            operation_user=self.username,
+            credentials_provider=lambda: (self.username, self.password),
+            traffic_allowed=lambda: not self.removed and not self.auth_requires_input,
+        )
         self.client = IclassClient(mode=("webvpn" if mode == "webvpn" else "direct"))
         self.boya_client = BoyaClient(mode=("webvpn" if mode == "webvpn" else "direct"))
         self.bind_client(self.client)
@@ -275,6 +281,9 @@ class AccountState:
         client.request_guard = lambda: client.traffic_allowed() and not self.maintenance
         if isinstance(client, IclassClient):
             client.verification_required = self.require_verification
+            client.credentials_provider = lambda: (self.username, self.password)
+            client.ibuaa = self.ibuaa
+            self.ibuaa.interactive_auth_getter = lambda: client.interactive_auth.get()
 
     def require_verification(self, reason):
         self.auth_requires_input = True
@@ -360,6 +369,7 @@ async def dispose_account(account):
         await asyncio.to_thread(close_boya)
         async with account.client._signin_lock:
             await account.client.close()
+        await account.ibuaa.close()
     account.password = ""
     account.boya_pending_courses.clear()
 
@@ -714,6 +724,7 @@ async def _connect_single_account(acc: AccountState) -> bool:
                     except Exception:
                         pass
                 else:
+                    regular_read_failed(acc)
                     add_log("warning", "统一认证成功，常规考勤尚未就绪；博雅状态以授权指示为准。", username=acc.username, user_name=acc.name)
 
                 # 再同步博雅系统授权与课程数据
@@ -968,6 +979,8 @@ async def _login_locked(req: LoginRequest):
         acc = accounts[req.username]
     elif req.username in accounts:
         acc = accounts[req.username]
+        if req.password and acc.password != req.password:
+            acc.ibuaa.clear_session()
         acc.password = req.password
         acc.mode = req_mode
         acc.remember = bool(req.remember)
@@ -1027,19 +1040,7 @@ async def _login_locked(req: LoginRequest):
         add_log("success", f"统一身份认证成功！欢迎您，{acc.name}", username=acc.username, user_name=acc.name)
         active_username = acc.username
 
-        # 优先同步博雅系统授权与课程数据
-        ready = False
-        try:
-            ready = await asyncio.to_thread(sync_boya_login, acc, attempt_mode, acc.client.client.cookies)
-            if ready:
-                add_log("success", "博雅授权与排课同步成功。", username=acc.username, user_name=acc.name, category="boya")
-        except Exception as be:
-            logger.debug(f"Boya auto sync during login: {type(be).__name__}")
-            add_log("warning", f"【{acc.name}】博雅系统授权同步异常: {type(be).__name__}", username=acc.username, user_name=acc.name, category="boya")
-        if acc.auth_requires_input:
-            return {"status": acc.auth_input_reason, "message": "学校要求本人完成安全验证"}
-
-        # 接入 iclass 课堂签到系统
+        # 先轻量接入 iclass 课堂签到系统
         add_log("info", f"正在接入 iclass 课堂签到系统 ({'校园网直连' if attempt_mode == 'direct' else 'WebVPN 外网'})...", username=acc.username, user_name=acc.name)
         iclass_ok = await acc.client.login_iclass()
         if acc.auth_requires_input:
@@ -1056,14 +1057,30 @@ async def _login_locked(req: LoginRequest):
                 acc.regular_health = {"stale":False,"last_success":china_now().isoformat(timespec="seconds")}
             except Exception as ce:
                 iclass_ok = False
+                regular_read_failed(acc, getattr(ce, "retry_after", 0))
                 add_log("error", f"【{acc.name}】拉取今日课表失败: {type(ce).__name__}", username=acc.username, user_name=acc.name, category="regular")
         else:
+            regular_read_failed(acc)
             add_log("warning", "统一认证成功，常规考勤尚未就绪；博雅状态以授权指示为准。", username=acc.username, user_name=acc.name)
+
+        # 再同步博雅系统授权与课程数据
+        ready = False
+        try:
+            ready = await asyncio.to_thread(sync_boya_login, acc, attempt_mode, acc.client.client.cookies)
+            if ready:
+                add_log("success", "博雅授权与排课同步成功。", username=acc.username, user_name=acc.name, category="boya")
+        except Exception as be:
+            logger.debug(f"Boya auto sync during login: {type(be).__name__}")
+            add_log("warning", f"【{acc.name}】博雅系统授权同步异常: {type(be).__name__}", username=acc.username, user_name=acc.name, category="boya")
+        if acc.auth_requires_input:
+            return {"status": acc.auth_input_reason, "message": "学校要求本人完成安全验证"}
 
         if acc.removed:
             raise HTTPException(status_code=409, detail="认证过程中账号已移除")
         if req.sms_action:
             acc.mode = attempt_mode
+            if req.auto_checkin is not None:
+                acc.auto_checkin = bool(req.auto_checkin)
         sync_config()
         return {
             "status": "success",
@@ -1197,8 +1214,20 @@ async def perform_signin(req: SigninRequest):
     )
     target_client, epoch = target_acc.client, target_acc.auth_epoch
     def current_operation():
-        return not target_acc.removed and not target_acc.maintenance and target_acc.client is target_client and target_acc.auth_epoch == epoch
-    success, msg = await target_client.perform_signin(req.course_id, guard=current_operation)
+        return not target_acc.removed and not target_acc.maintenance and target_client is target_acc.client and target_acc.auth_epoch == epoch
+    try:
+        success, msg = await target_client.perform_signin(req.course_id, guard=current_operation)
+    except IclassSessionExpired:
+        add_log("warning", f"【{target_acc.name}】排课 [{req.course_id}] 课堂会话已过期，请稍后重试或重新连接", username=target_acc.username, user_name=target_acc.name)
+        return {"success": False, "message": "课堂会话已过期，请重新认证或稍后重试"}
+    except school_traffic.SchoolTrafficPaused as paused_err:
+        msg = str(paused_err)
+        add_log("warning", f"【{target_acc.name}】排课 [{req.course_id}] 签到受限: {msg}", username=target_acc.username, user_name=target_acc.name)
+        return {"success": False, "message": msg}
+    except Exception as exc:
+        err_kind = type(exc).__name__
+        add_log("warning", f"【{target_acc.name}】排课 [{req.course_id}] 签到未确认({err_kind})，请核对官方课表", username=target_acc.username, user_name=target_acc.name)
+        return {"success": False, "message": f"签到请求异常({err_kind})，请核对官方课表后再试"}
     if success:
         add_log("success", f"【{target_acc.name}】排课 [{req.course_id}] 签到成功: {msg}", username=target_acc.username, user_name=target_acc.name)
         # 步骤完成铁律：签到成功后立即向学校拉取最新课表，即时更新内存与前台状态
@@ -1485,7 +1514,9 @@ async def refresh_boya_data(username: Optional[str] = None):
         curr.boya_all_courses = await asyncio.to_thread(curr.boya_client.query_courses)
         curr.boya_selected_courses = await asyncio.to_thread(curr.boya_client.query_chosen_courses)
         curr.boya_statistics = await asyncio.to_thread(curr.boya_client.query_statistics)
-        curr.boya_last_refresh_time = datetime.datetime.now().strftime("%H:%M:%S")
+        curr.boya_last_refresh_time = china_now().isoformat(timespec="seconds")
+        curr.boya_health = {"stale": False, "last_success": curr.boya_last_refresh_time, "error": None}
+        boya_scheduler.record_external_sync(curr)
         add_log("success", f"【{curr.name}】博雅全部数据（课程、已选、学分统计）刷新成功！", username=curr.username, user_name=curr.name, category="boya")
         return {
             "status": "success",
@@ -1516,7 +1547,11 @@ async def boya_action_response(req, action):
         raise
     except Exception as exc:
         add_log("warning", "博雅操作暂未完成：" + type(exc).__name__, username=acc.username, user_name=acc.name, category="boya")
-        safe_message = exc.message if isinstance(exc, BoyaApiError) else str(exc) if isinstance(exc, (BoyaSessionExpired, operations.OperationBusy)) else "通信未完成，写入结果可能待官方复核；请刷新官方记录，不要反复提交"
+        safe_message = (
+            exc.message if isinstance(exc, BoyaApiError)
+            else str(exc) if isinstance(exc, (BoyaSessionExpired, operations.OperationBusy, school_traffic.SchoolTrafficPaused))
+            else "通信未完成，写入结果可能待官方复核；请刷新官方记录，不要反复提交"
+        )
         return {"status": "error", "message": safe_message, "error_type": type(exc).__name__}
 
 @app.post("/api/boya/select")

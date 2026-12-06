@@ -15,6 +15,7 @@ a = Analysis(
         'core.boya_crypto',
         'core.boya_client',
         'core.boya_scheduler',
+        'core.ibuaa',
         'core.autostart',
         'qrcode',
         'qrcode.image.pil',
@@ -97,8 +98,8 @@ app = BUNDLE(
     info_plist={
         'CFBundleDisplayName': 'BUAA 课程独立签到助手',
         'CFBundleName': 'BUAA-Signin',
-        'CFBundleShortVersionString': '1.4.22',
-        'CFBundleVersion': '1.4.22',
+        'CFBundleShortVersionString': '1.4.23',
+        'CFBundleVersion': '1.4.23',
         'NSHighResolutionCapable': 'True',
         'LSUIElement': '0',
     },

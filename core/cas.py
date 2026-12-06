@@ -10,7 +10,9 @@ from typing import Dict, Optional, Tuple
 class CasParser:
     EXECUTION_REGEX = re.compile(r'<input[^>]*name=["\']execution["\'][^>]*value=["\']([^"\']+)["\'][^>]*>', re.I)
     TIP_REGEX = re.compile(r'<div[^>]*class=["\'][^"\']*tip-text[^"\']*["\'][^>]*>([\s\S]*?)</div>', re.I)
-    CAPTCHA_CONFIG_REGEX = re.compile(r'config\.captcha\s*=\s*\{\s*type:\s*[\'"]([^\'"]+)[\'"],\s*id:\s*[\'"]([^\'"]+)[\'"]')
+    CAPTCHA_CONFIG_REGEX = re.compile(r'config\.captcha\s*=\s*\{([^}]+)\}')
+    CAPTCHA_TYPE_REGEX = re.compile(r'''(?:['"])?type(?:['"])?\s*:\s*(['"])([^'"]+)\1''')
+    CAPTCHA_ID_REGEX = re.compile(r'''(?:['"])?id(?:['"])?\s*:\s*(['"])([^'"]+)\1''')
     INPUT_TAG_REGEX = re.compile(r'<input\b([^>]*)>', re.I)
     ATTR_REGEX = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*["\']([^"\']*)["\']')
     CONTINUE_FORM = re.compile(r'<form\b[^>]*\bid\s*=\s*["\']continueForm["\']', re.I)
@@ -33,9 +35,14 @@ class CasParser:
     @classmethod
     def detect_captcha(cls, html: str) -> Optional[Tuple[str, str]]:
         """检测是否需要验证码，返回 (captcha_type, captcha_id)"""
-        match = cls.CAPTCHA_CONFIG_REGEX.search(html)
-        if match:
-            return match.group(1), match.group(2)
+        match = cls.CAPTCHA_CONFIG_REGEX.search(html or "")
+        if not match:
+            return None
+        block = match.group(1)
+        m_type = cls.CAPTCHA_TYPE_REGEX.search(block)
+        m_id = cls.CAPTCHA_ID_REGEX.search(block)
+        if m_type and m_id:
+            return m_type.group(2), m_id.group(2)
         return None
 
     @classmethod

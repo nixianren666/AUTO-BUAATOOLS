@@ -38,9 +38,14 @@ def seed(backend):
         account.client.session_id = "fixture-session-" + str(index)
         classes = [{"id": "100" + str(index), "courseSchedId": "100" + str(index), "courseId":"9001", "courseName": "模拟常规课堂 " + str(index), "classBeginTime": text(timedelta(minutes=5)), "classEndTime": text(timedelta(minutes=65)), "signStatus": 0, "classroomName": "模拟教室", "teacherName": "模拟教师"}]
         chosen = [dict(pool[0]),dict(pool[1])]
-        def regular(request, classes=classes):
+        async def fake_oauth_code(_url="", idx=index):
+            return f"fixture-oauth-code-{idx}"
+        account.ibuaa.acquire_iclass_oauth_code = fake_oauth_code
+        def regular(request, classes=classes, idx=index):
             if "get_timestamp" in request.url.path:
                 return httpx.Response(200,json={"STATUS":"0","timestamp":str(int(now().replace(tzinfo=CHINA).timestamp()*1000))})
+            if request.method == "POST" and "get_sign_secret" in request.url.path:
+                return httpx.Response(200,json={"STATUS":"0","taskid":f"fixture-task-{idx}","signSecret":"0123456789abcdef0123456789abcdef","expire":60})
             if request.method == "POST" and ("stu_auto_sign" in request.url.path or "stu_scan_sign" in request.url.path):
                 classes[0]["signStatus"] = 1
                 return httpx.Response(200,json={"STATUS":"0","result":{"stuSignStatus":1}})
